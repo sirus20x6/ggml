@@ -15,8 +15,14 @@
 #include <string>
 #include <vector>
 
-#define GGUF_MAX_STRING_LENGTH  (1024*1024*1024)
-#define GGUF_MAX_ARRAY_ELEMENTS (1024*1024*1024)
+// GGUF files are accepted from untrusted worker model directories.  The old
+// one-billion-entry/string limits still allowed multi-GB allocations before a
+// malformed file was rejected.  These ceilings are far above current model
+// metadata while keeping parsing bounded.
+#define GGUF_MAX_STRING_LENGTH  (64*1024*1024)
+#define GGUF_MAX_ARRAY_ELEMENTS (16*1024*1024)
+#define GGUF_MAX_TENSORS        (1024*1024)
+#define GGUF_MAX_KV_PAIRS       (1024*1024)
 
 #ifdef _WIN32
 #    define gguf_ftell _ftelli64
@@ -514,7 +520,8 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
     if (ok && gr.read(n_tensors)) {
         static_assert(sizeof(size_t) <= 8 && sizeof(gguf_tensor_info) >= 2, "int64_t insufficient for indexing");
-        if (n_tensors < 0 || n_tensors > int64_t(SIZE_MAX/sizeof(gguf_tensor_info))) {
+        if (n_tensors < 0 || n_tensors > GGUF_MAX_TENSORS ||
+            n_tensors > int64_t(SIZE_MAX/sizeof(gguf_tensor_info))) {
             GGML_LOG_ERROR("%s: number of tensors is %" PRIi64 " but must be in [0, %zu]\n",
                 __func__, n_tensors, SIZE_MAX/sizeof(gguf_tensor_info));
             ok = false;
@@ -525,7 +532,8 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
     if (ok && gr.read(n_kv)) {
         static_assert(sizeof(size_t) <= 8 && sizeof(gguf_tensor_info) >= 2, "int64_t insufficient for indexing");
-        if (n_kv < 0 || n_kv > int64_t(SIZE_MAX/sizeof(gguf_kv))) {
+        if (n_kv < 0 || n_kv > GGUF_MAX_KV_PAIRS ||
+            n_kv > int64_t(SIZE_MAX/sizeof(gguf_kv))) {
             GGML_LOG_ERROR("%s: number of key value pairs is %" PRIi64 " but must be in [0, %zu]\n",
                     __func__, n_kv, SIZE_MAX/sizeof(gguf_kv));
             ok = false;
