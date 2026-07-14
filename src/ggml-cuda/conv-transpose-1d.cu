@@ -21,11 +21,21 @@ static  __global__ void conv_transpose_1d_kernel(
         int kernel_offset = (src0_ne0 * src0_ne1 * c) + (out_index * src0_ne0);
         int input_offset = src1_ne0 * c;
 
-        for (int i = 0; i < src1_ne0; i++) {
-            if (!(idx >= i*s0 && idx < i*s0 + src0_ne0)) {
-                continue;
-            }
-            int weight_idx = idx - i*s0;
+        // Only inputs i with  i*s0 <= idx < i*s0 + src0_ne0  contribute. Loop that small
+        // range (at most ceil(src0_ne0/s0) values) instead of the whole input length: the
+        // naive kernel was O(input_len) per output element, which is catastrophic for long
+        // 1-D sequences (e.g. audio VAE upsampling to millions of samples).
+        int i_hi = idx / s0;
+        if (i_hi > src1_ne0 - 1) {
+            i_hi = src1_ne0 - 1;
+        }
+        int i_lo  = 0;
+        int i_thr = idx - src0_ne0 + 1;   // need i*s0 >= i_thr
+        if (i_thr > 0) {
+            i_lo = (i_thr + s0 - 1) / s0;  // ceil(i_thr / s0)
+        }
+        for (int i = i_lo; i <= i_hi; i++) {
+            int weight_idx = idx - i*s0;   // in [0, src0_ne0) by construction
 
             float kernel_weight = src0[kernel_offset + weight_idx];
             float input_value =  src1[input_offset+i];
