@@ -4837,6 +4837,15 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
     CUDA_CHECK(cudaMemGetInfo(free, total));
 }
 
+extern "C" GGML_BACKEND_API uint32_t ggml_backend_cuda_get_device_thread_capacity(int device);
+
+extern "C" GGML_BACKEND_API uint32_t ggml_backend_cuda_get_device_thread_capacity(int device) {
+    cudaDeviceProp prop;
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+    return static_cast<uint32_t>(prop.multiProcessorCount) *
+           static_cast<uint32_t>(prop.maxThreadsPerMultiProcessor);
+}
+
 bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
     if (getenv("GGML_CUDA_REGISTER_HOST") == nullptr) {
         return false;
