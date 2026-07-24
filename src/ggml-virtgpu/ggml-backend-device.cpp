@@ -31,7 +31,8 @@ static void ggml_backend_remoting_device_get_memory(ggml_backend_dev_t dev, size
 
 static bool ggml_backend_remoting_tensor_uses_private_fp8(const ggml_tensor * tensor) {
     for (const ggml_tensor * current = tensor; current != nullptr; current = current->view_src) {
-        if (current->type == GGML_TYPE_F8_E4M3FN_FAST) {
+        if (current->type == GGML_TYPE_F8_E4M3FN_FAST ||
+            current->type == GGML_TYPE_I8_CONVROT) {
             return true;
         }
     }

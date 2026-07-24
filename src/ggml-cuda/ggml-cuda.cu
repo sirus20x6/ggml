@@ -29,6 +29,7 @@
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
+#include "ggml-cuda/int8-convrot.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmvf.cuh"
@@ -2576,6 +2577,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
                             ggml_cuda_op_mul_mat_fast_fp8, nullptr);
         return;
     }
+    if (src0->type == GGML_TYPE_I8_CONVROT) {
+        GGML_ASSERT(!split);
+        ggml_cuda_op_mul_mat(ctx, src0, src1, dst,
+                            ggml_cuda_op_mul_mat_int8_convrot, nullptr);
+        return;
+    }
 
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
     // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
@@ -3307,12 +3314,16 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
 
-        bool uses_private_fast_fp8 = node->type == GGML_TYPE_F8_E4M3FN_FAST;
-        for (int source = 0; source < GGML_MAX_SRC && !uses_private_fast_fp8; ++source) {
-            uses_private_fast_fp8 = node->src[source] != nullptr &&
-                                    node->src[source]->type == GGML_TYPE_F8_E4M3FN_FAST;
+        bool uses_private_linear =
+            node->type == GGML_TYPE_F8_E4M3FN_FAST ||
+            node->type == GGML_TYPE_I8_CONVROT;
+        for (int source = 0; source < GGML_MAX_SRC && !uses_private_linear; ++source) {
+            uses_private_linear =
+                node->src[source] != nullptr &&
+                (node->src[source]->type == GGML_TYPE_F8_E4M3FN_FAST ||
+                 node->src[source]->type == GGML_TYPE_I8_CONVROT);
         }
-        if (uses_private_fast_fp8) {
+        if (uses_private_linear) {
             // cuBLASLt itself supports capture, but phase one creates shape
             // descriptors and chooses an implicit algorithm at submission.
             // Keep that lifecycle outside capture until descriptors, algo and
@@ -5168,9 +5179,78 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
     }
 
     bool uses_private_fast_fp8 = op->type == GGML_TYPE_F8_E4M3FN_FAST;
-    for (int i = 0; i < GGML_MAX_SRC && !uses_private_fast_fp8; ++i) {
-        uses_private_fast_fp8 = op->src[i] != nullptr &&
-                                op->src[i]->type == GGML_TYPE_F8_E4M3FN_FAST;
+    bool uses_private_int8 = op->type == GGML_TYPE_I8_CONVROT;
+    for (int i = 0;
+         i < GGML_MAX_SRC && !uses_private_fast_fp8 && !uses_private_int8;
+         ++i) {
+        uses_private_fast_fp8 =
+            op->src[i] != nullptr &&
+            op->src[i]->type == GGML_TYPE_F8_E4M3FN_FAST;
+        uses_private_int8 =
+            op->src[i] != nullptr &&
+            op->src[i]->type == GGML_TYPE_I8_CONVROT;
+    }
+    if (uses_private_int8) {
+        switch (op->op) {
+            case GGML_OP_NONE:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_VIEW:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+                return true;
+            case GGML_OP_MUL_MAT: {
+                const ggml_tensor * weight = op->src[0];
+                const ggml_tensor * activation = op->src[1];
+                const ggml_tensor * scales = op->src[2];
+                if (weight == nullptr || activation == nullptr ||
+                    scales == nullptr ||
+                    weight->type != GGML_TYPE_I8_CONVROT ||
+                    activation->type != GGML_TYPE_F32 ||
+                    scales->type != GGML_TYPE_F32 ||
+                    op->type != GGML_TYPE_F32 ||
+                    ggml_nelements(scales) != weight->ne[1]) {
+                    return false;
+                }
+                if (!ggml_cuda_int8_convrot_device_supported(
+                        ggml_cuda_info().devices[dev_ctx->device].cc)) {
+                    return false;
+                }
+                if (weight->ne[2] != 1 || weight->ne[3] != 1 ||
+                    activation->ne[2] != 1 || activation->ne[3] != 1 ||
+                    op->ne[2] != 1 || op->ne[3] != 1 ||
+                    weight->ne[0] < 256 || weight->ne[0] > 16384 ||
+                    weight->ne[0] % 256 != 0 ||
+                    weight->ne[1] <= 0 || weight->ne[1] > INT_MAX ||
+                    weight->ne[1] % 4 != 0 ||
+                    activation->ne[1] <= 0 ||
+                    activation->ne[1] > INT_MAX) {
+                    return false;
+                }
+                if (!ggml_is_contiguous(weight) ||
+                    !ggml_is_contiguous(activation) ||
+                    !ggml_is_contiguous(scales) ||
+                    !ggml_is_contiguous(op) ||
+                    ggml_is_transposed(weight) ||
+                    ggml_is_transposed(activation) ||
+                    weight->view_src != nullptr ||
+                    scales->view_src != nullptr ||
+                    op->view_src != nullptr ||
+                    (activation->view_src != nullptr &&
+                     activation->view_offs % 16 != 0)) {
+                    return false;
+                }
+                if ((weight->buffer != nullptr &&
+                     ggml_backend_buft_is_cuda_split(weight->buffer->buft)) ||
+                    (activation->buffer != nullptr &&
+                     ggml_backend_buft_is_cuda_split(
+                         activation->buffer->buft))) {
+                    return false;
+                }
+                return true;
+            }
+            default:
+                return false;
+        }
     }
     if (uses_private_fast_fp8) {
         switch (op->op) {

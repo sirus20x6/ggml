@@ -432,7 +432,10 @@ extern "C" {
         // Private unit-scale E4M3FN storage for the opt-in fast Linear path.
         // This is intentionally not a GGUF or stable-diffusion public type.
         GGML_TYPE_F8_E4M3FN_FAST = 42,
-        GGML_TYPE_COUNT   = 43,
+        // Private raw authored Comfy TensorWise INT8/ConvRot Linear storage.
+        // CUDA consumes its required per-output-row scales from MUL_MAT src[2].
+        GGML_TYPE_I8_CONVROT = 43,
+        GGML_TYPE_COUNT   = 44,
     };
 
     // precision

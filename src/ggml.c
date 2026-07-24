@@ -1030,6 +1030,12 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_size                = sizeof(uint8_t),
         .is_quantized             = false,
     },
+    [GGML_TYPE_I8_CONVROT] = {
+        .type_name                = "i8_convrot_internal",
+        .blck_size                = 1,
+        .type_size                = sizeof(int8_t),
+        .is_quantized             = false,
+    },
 };
 
 const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type) {

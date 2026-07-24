@@ -429,9 +429,17 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     bool uses_private_fp8 = op->type == GGML_TYPE_F8_E4M3FN_FAST;
+    bool uses_private_int8 = op->type == GGML_TYPE_I8_CONVROT;
     for (int i = 0; i < GGML_MAX_SRC && !uses_private_fp8; ++i) {
         uses_private_fp8 = op->src[i] != nullptr &&
                            op->src[i]->type == GGML_TYPE_F8_E4M3FN_FAST;
+        uses_private_int8 =
+            uses_private_int8 ||
+            (op->src[i] != nullptr &&
+             op->src[i]->type == GGML_TYPE_I8_CONVROT);
+    }
+    if (uses_private_int8) {
+        return false;
     }
     if (uses_private_fp8) {
         // Phase 1 deliberately supports only metadata views and CPU reference

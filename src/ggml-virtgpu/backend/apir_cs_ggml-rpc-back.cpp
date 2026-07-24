@@ -28,7 +28,9 @@ std::unordered_set<ggml_backend_buffer_t> apir_get_track_backend_buffers() {
 }
 
 ggml_tensor * apir_deserialize_tensor(ggml_context * ctx, const apir_rpc_tensor * tensor) {
-    if (tensor->type >= GGML_TYPE_COUNT || tensor->type == GGML_TYPE_F8_E4M3FN_FAST) {
+    if (tensor->type >= GGML_TYPE_COUNT ||
+        tensor->type == GGML_TYPE_F8_E4M3FN_FAST ||
+        tensor->type == GGML_TYPE_I8_CONVROT) {
         GGML_LOG_ERROR("[%s] invalid or private tensor type received: %u\n",
                        __func__, tensor->type);
         return nullptr;

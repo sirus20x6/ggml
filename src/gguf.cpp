@@ -707,7 +707,8 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
             // check that tensor type is within defined range
             if (info.t.type < 0 || info.t.type >= GGML_TYPE_COUNT ||
-                info.t.type == GGML_TYPE_F8_E4M3FN_FAST) {
+                info.t.type == GGML_TYPE_F8_E4M3FN_FAST ||
+                info.t.type == GGML_TYPE_I8_CONVROT) {
                 GGML_LOG_ERROR("%s: tensor '%s' has invalid or private ggml type %d\n",
                     __func__, info.t.name, info.t.type);
                 ok = false;
@@ -1377,7 +1378,8 @@ void gguf_add_tensor(
         const struct ggml_tensor * tensor) {
     GGML_ASSERT(tensor);
     GGML_ASSERT(tensor->type != GGML_TYPE_F8_E4M3FN_FAST &&
-                "private FP8 runtime storage cannot be serialized as GGUF");
+                tensor->type != GGML_TYPE_I8_CONVROT &&
+                "private runtime storage cannot be serialized as GGUF");
     if (gguf_find_tensor(ctx, tensor->name) != -1) {
         GGML_ABORT("duplicate tensor name: %s", tensor->name);
     }
@@ -1391,7 +1393,8 @@ void gguf_add_tensor(
 
 void gguf_set_tensor_type(struct gguf_context * ctx, const char * name, enum ggml_type type) {
     GGML_ASSERT(type != GGML_TYPE_F8_E4M3FN_FAST &&
-                "private FP8 runtime storage cannot be serialized as GGUF");
+                type != GGML_TYPE_I8_CONVROT &&
+                "private runtime storage cannot be serialized as GGUF");
     const int64_t tensor_id = gguf_find_tensor(ctx, name);
     if (tensor_id < 0) {
         GGML_ABORT("tensor not found: %s", name);
@@ -1512,7 +1515,8 @@ struct gguf_writer_base {
 
     void write_tensor_meta(const struct gguf_tensor_info & info) {
         GGML_ASSERT(info.t.type != GGML_TYPE_F8_E4M3FN_FAST &&
-                    "private FP8 runtime storage cannot be serialized as GGUF");
+                    info.t.type != GGML_TYPE_I8_CONVROT &&
+                    "private runtime storage cannot be serialized as GGUF");
         write(info.t.name);
 
         const uint32_t n_dims = ggml_n_dims(&info.t);

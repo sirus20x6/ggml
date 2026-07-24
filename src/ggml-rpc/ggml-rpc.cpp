@@ -406,7 +406,8 @@ static bool ggml_backend_buffer_is_rpc(ggml_backend_buffer_t buffer) {
 
 static bool rpc_tensor_uses_private_fp8(const ggml_tensor * tensor) {
     for (const ggml_tensor * current = tensor; current != nullptr; current = current->view_src) {
-        if (current->type == GGML_TYPE_F8_E4M3FN_FAST) {
+        if (current->type == GGML_TYPE_F8_E4M3FN_FAST ||
+            current->type == GGML_TYPE_I8_CONVROT) {
             return true;
         }
     }
@@ -1006,7 +1007,9 @@ bool rpc_server::buffer_clear(const rpc_msg_buffer_clear_req & request) {
 
 ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor) {
     // Validate tensor type before using it
-    if (tensor->type >= GGML_TYPE_COUNT || tensor->type == GGML_TYPE_F8_E4M3FN_FAST) {
+    if (tensor->type >= GGML_TYPE_COUNT ||
+        tensor->type == GGML_TYPE_F8_E4M3FN_FAST ||
+        tensor->type == GGML_TYPE_I8_CONVROT) {
         GGML_LOG_ERROR("[%s] invalid tensor type received: %u\n", __func__, tensor->type);
         return nullptr;
     }
