@@ -403,6 +403,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_I32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_i32,
     },
+    [GGML_TYPE_F8_E4M3FN_FAST] = {
+        .from_float               = (ggml_from_float_t) ggml_fp32_via_bf16_to_fp8_e4m3fn_fast_row,
+        .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_f8_e4m3fn_fast,
+        .vec_dot_type             = GGML_TYPE_F8_E4M3FN_FAST,
+        .nrows                    = 1,
+    },
 };
 
 const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type) {

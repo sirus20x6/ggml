@@ -9,7 +9,13 @@
 #include <vector>
 
 apir_rpc_tensor apir_serialize_tensor(const ggml_tensor * tensor) {
-    apir_rpc_tensor result;
+    apir_rpc_tensor result{};
+    for (const ggml_tensor * current = tensor; current != nullptr; current = current->view_src) {
+        if (current->type == GGML_TYPE_F8_E4M3FN_FAST) {
+            GGML_LOG_ERROR("[%s] private FP8 runtime storage cannot cross virtgpu\n", __func__);
+            return result;
+        }
+    }
     result.id   = reinterpret_cast<uint64_t>(tensor);
     result.type = tensor->type;
     if (tensor->buffer) {

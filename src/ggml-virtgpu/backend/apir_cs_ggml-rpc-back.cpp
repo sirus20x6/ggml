@@ -28,6 +28,11 @@ std::unordered_set<ggml_backend_buffer_t> apir_get_track_backend_buffers() {
 }
 
 ggml_tensor * apir_deserialize_tensor(ggml_context * ctx, const apir_rpc_tensor * tensor) {
+    if (tensor->type >= GGML_TYPE_COUNT || tensor->type == GGML_TYPE_F8_E4M3FN_FAST) {
+        GGML_LOG_ERROR("[%s] invalid or private tensor type received: %u\n",
+                       __func__, tensor->type);
+        return nullptr;
+    }
     ggml_tensor * result =
         ggml_new_tensor_4d(ctx, (ggml_type) tensor->type, tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->ne[3]);
     for (uint32_t i = 0; i < GGML_MAX_DIMS; i++) {

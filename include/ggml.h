@@ -429,19 +429,30 @@ extern "C" {
         GGML_TYPE_MXFP4   = 39, // MXFP4 (1 block)
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
-        GGML_TYPE_COUNT   = 42,
+        // Private unit-scale E4M3FN storage for the opt-in fast Linear path.
+        // This is intentionally not a GGUF or stable-diffusion public type.
+        GGML_TYPE_F8_E4M3FN_FAST = 42,
+        GGML_TYPE_COUNT   = 43,
     };
 
     // precision
     enum ggml_prec {
         GGML_PREC_DEFAULT =  0, // stored as ggml_tensor.op_params, 0 by default
         GGML_PREC_F32     = 10,
+        // Preserve full IEEE F32 multiply inputs as well as F32 accumulation.
+        // This is intentionally distinct from GGML_PREC_F32, whose CUDA paths
+        // may still select TF32 math.
+        GGML_PREC_F32_IEEE = 11,
     };
 
     // op hint
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        // Private F8_E4M3FN_FAST contract: derive one F32 activation scale
+        // from the BF16-rounded input, quantize by it, and restore it into the
+        // F32 accumulator. Ordinary/private explicit FAST keeps hint NONE.
+        GGML_HINT_FAST_FP8_DYNAMIC_ACTIVATION_SCALE = 2,
     };
 
     // model file types
@@ -757,6 +768,17 @@ extern "C" {
     GGML_API size_t  ggml_element_size(const struct ggml_tensor * tensor);
 
     GGML_API bool    ggml_is_quantized(enum ggml_type type);
+
+    // E4M3FN codec used by private raw FP8 storage. The direct converter matches
+    // hardware/PyTorch casts; the fast converter first clamps finite inputs to
+    // the E4M3FN finite range used by fast Linear activation quantization.
+    GGML_API float   ggml_fp8_e4m3fn_to_fp32       (uint8_t value);
+    GGML_API uint8_t ggml_fp32_to_fp8_e4m3fn       (float value);
+    GGML_API uint8_t ggml_fp32_to_fp8_e4m3fn_fast  (float value);
+    GGML_API void    ggml_fp8_e4m3fn_to_fp32_row   (const uint8_t * x, float * y, int64_t k);
+    GGML_API void    ggml_fp32_to_fp8_e4m3fn_row_ref(const float * x, uint8_t * y, int64_t k);
+    GGML_API void    ggml_fp32_to_fp8_e4m3fn_fast_row(const float * x, uint8_t * y, int64_t k);
+    GGML_API void    ggml_fp32_via_bf16_to_fp8_e4m3fn_fast_row(const float * x, uint8_t * y, int64_t k);
 
     // TODO: temporary until model loading of ggml examples is refactored
     GGML_API enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype);

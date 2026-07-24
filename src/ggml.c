@@ -618,6 +618,106 @@ FILE * ggml_fopen(const char * fname, const char * mode) {
 
 }
 
+float ggml_fp8_e4m3fn_to_fp32(uint8_t value) {
+    const uint32_t sign     = value >> 7;
+    const uint32_t exponent = (value >> 3) & 0x0f;
+    const uint32_t mantissa = value & 0x07;
+
+    if (exponent == 0x0f && mantissa == 0x07) {
+        return copysignf(NAN, sign ? -1.0f : 1.0f);
+    }
+
+    const float result = exponent == 0
+        ? ldexpf((float) mantissa, -9)
+        : ldexpf(1.0f + (float) mantissa / 8.0f, (int) exponent - 7);
+    return sign ? -result : result;
+}
+
+static uint8_t ggml_fp32_to_fp8_e4m3fn_nearest_positive(float value) {
+    int lo = 0;
+    int hi = 126;
+
+    while (lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (ggml_fp8_e4m3fn_to_fp32((uint8_t) mid) < value) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    if (lo == 0) {
+        return 0;
+    }
+
+    const uint8_t upper = (uint8_t) lo;
+    const uint8_t lower = (uint8_t) (lo - 1);
+    const float upper_distance = ggml_fp8_e4m3fn_to_fp32(upper) - value;
+    const float lower_distance = value - ggml_fp8_e4m3fn_to_fp32(lower);
+
+    if (lower_distance < upper_distance) {
+        return lower;
+    }
+    if (upper_distance < lower_distance) {
+        return upper;
+    }
+    return (lower & 1u) == 0u ? lower : upper;
+}
+
+uint8_t ggml_fp32_to_fp8_e4m3fn(float input) {
+    const bool negative = signbit(input);
+    const float value = fabsf(input);
+    uint8_t result;
+
+    if (isnan(value)) {
+        result = 127;
+    } else if (value <= 464.0f) {
+        result = ggml_fp32_to_fp8_e4m3fn_nearest_positive(value);
+    } else {
+        result = 127;
+    }
+
+    return (uint8_t) (result | (negative ? 0x80u : 0u));
+}
+
+uint8_t ggml_fp32_to_fp8_e4m3fn_fast(float value) {
+    // Comparisons deliberately leave NaNs and signed zero untouched.
+    if (value > 448.0f) {
+        value = 448.0f;
+    } else if (value < -448.0f) {
+        value = -448.0f;
+    }
+    return ggml_fp32_to_fp8_e4m3fn(value);
+}
+
+void ggml_fp8_e4m3fn_to_fp32_row(const uint8_t * x, float * y, int64_t k) {
+    for (int64_t i = 0; i < k; ++i) {
+        y[i] = ggml_fp8_e4m3fn_to_fp32(x[i]);
+    }
+}
+
+void ggml_fp32_to_fp8_e4m3fn_row_ref(const float * x, uint8_t * y, int64_t k) {
+    for (int64_t i = 0; i < k; ++i) {
+        y[i] = ggml_fp32_to_fp8_e4m3fn(x[i]);
+    }
+}
+
+void ggml_fp32_to_fp8_e4m3fn_fast_row(const float * x, uint8_t * y, int64_t k) {
+    for (int64_t i = 0; i < k; ++i) {
+        y[i] = ggml_fp32_to_fp8_e4m3fn_fast(x[i]);
+    }
+}
+
+void ggml_fp32_via_bf16_to_fp8_e4m3fn_fast_row(const float * x, uint8_t * y, int64_t k) {
+    for (int64_t i = 0; i < k; ++i) {
+        // The first proven native-fast scope is ComfyUI's Blackwell FLUX path:
+        // model inputs are BF16 before fp8_linear clamps and casts them to E4M3.
+        // Keep this rounding point distinct from the format codec above.
+        const float bf16_value = ggml_compute_bf16_to_fp32(ggml_compute_fp32_to_bf16(x[i]));
+        y[i] = ggml_fp32_to_fp8_e4m3fn_fast(bf16_value);
+    }
+}
+
 static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
     [GGML_TYPE_I8] = {
         .type_name                = "i8",
@@ -922,6 +1022,12 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_name                = "TYPE_IQ4_NL_8_8 REMOVED, use IQ4_NL with runtime repacking",
         .blck_size                = 0,
         .type_size                = 0,
+        .is_quantized             = false,
+    },
+    [GGML_TYPE_F8_E4M3FN_FAST] = {
+        .type_name                = "f8_e4m3fn_fast_internal",
+        .blck_size                = 1,
+        .type_size                = sizeof(uint8_t),
         .is_quantized             = false,
     },
 };
@@ -4756,9 +4862,11 @@ struct ggml_tensor * ggml_conv_2d_dw(
         int                   d0,
         int                   d1) {
     struct ggml_tensor * new_a = ggml_reshape_4d(ctx, a, a->ne[0], a->ne[1], 1, a->ne[2] * a->ne[3]);
+    // Preserve the kernel precision. Existing F16 depthwise callers stay F16, while models such
+    // as DAT that explicitly require F32 no longer lose precision in an otherwise-F32 graph.
     struct ggml_tensor * im2col = ggml_im2col(ctx, new_a,
                                         ggml_reshape_4d(ctx, b, b->ne[0], b->ne[1], 1, b->ne[2] * b->ne[3]),
-                                        s0, s1, p0, p1, d0, d1, true, GGML_TYPE_F16); // [N * IC, OH, OW, KH * KW]
+                                        s0, s1, p0, p1, d0, d1, true, a->type); // [N * IC, OH, OW, KH * KW]
     struct ggml_tensor * new_b = ggml_reshape_4d(ctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1], b->ne[2], b->ne[3]); // [N * IC, OH, OW, KH * KW] => [N, IC, OH * OW, KH * KW]
 
     new_a = ggml_reshape_4d(ctx, new_a, (new_a->ne[0] * new_a->ne[1]), new_a->ne[2],  new_a->ne[3], 1);                       // [OC，1, KH, KW] => [1, OC, 1, KH * KW]

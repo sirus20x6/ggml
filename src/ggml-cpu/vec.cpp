@@ -8,6 +8,22 @@ ggml_fp16_t ggml_table_gelu_f16[1 << 16];
 // precomputed quick gelu table for f16 (128 KB)
 ggml_fp16_t ggml_table_gelu_quick_f16[1 << 16];
 
+void ggml_vec_dot_f8_e4m3fn_fast(int n, float * GGML_RESTRICT s, size_t bs,
+        const uint8_t * GGML_RESTRICT x, size_t bx,
+        const uint8_t * GGML_RESTRICT y, size_t by, int nrc) {
+    assert(nrc == 1);
+    GGML_UNUSED(bs);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    GGML_UNUSED(nrc);
+
+    float sum = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        sum += ggml_fp8_e4m3fn_to_fp32(x[i]) * ggml_fp8_e4m3fn_to_fp32(y[i]);
+    }
+    *s = sum;
+}
+
 void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc) {
    assert(nrc == 1);
    GGML_UNUSED(nrc);

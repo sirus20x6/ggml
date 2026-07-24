@@ -428,6 +428,23 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
+    bool uses_private_fp8 = op->type == GGML_TYPE_F8_E4M3FN_FAST;
+    for (int i = 0; i < GGML_MAX_SRC && !uses_private_fp8; ++i) {
+        uses_private_fp8 = op->src[i] != nullptr &&
+                           op->src[i]->type == GGML_TYPE_F8_E4M3FN_FAST;
+    }
+    if (uses_private_fp8) {
+        // Phase 1 deliberately supports only metadata views and CPU reference
+        // MUL_MAT. In particular, generic CPY/SET_ROWS conversion semantics are
+        // not valid for this private raw-weight representation.
+        return op->op == GGML_OP_MUL_MAT && src0 != nullptr && src1 != nullptr &&
+               src0->type == GGML_TYPE_F8_E4M3FN_FAST && op->type == GGML_TYPE_F32 &&
+               ggml_get_op_params_i32(op, 1) !=
+                   GGML_HINT_FAST_FP8_DYNAMIC_ACTIVATION_SCALE &&
+               (src1->type == GGML_TYPE_F32 ||
+                src1->type == GGML_TYPE_F8_E4M3FN_FAST);
+    }
+
     // check extra buffer types
     // note: only the first sources are checked for extra buffer types to reduce overhead, increase if necessary
     for (int i = 0; i < 4; i++) {

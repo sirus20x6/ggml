@@ -393,6 +393,20 @@ static bool ggml_backend_blas_device_supports_op(ggml_backend_dev_t dev, const s
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
 
+    for (const ggml_tensor * current = op; current != nullptr; current = current->view_src) {
+        if (current->type == GGML_TYPE_F8_E4M3FN_FAST) {
+            return false;
+        }
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        for (const ggml_tensor * current = op->src[i];
+             current != nullptr; current = current->view_src) {
+            if (current->type == GGML_TYPE_F8_E4M3FN_FAST) {
+                return false;
+            }
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_NONE:
         case GGML_OP_RESHAPE:

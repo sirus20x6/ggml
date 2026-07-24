@@ -404,9 +404,24 @@ static bool ggml_backend_buffer_is_rpc(ggml_backend_buffer_t buffer) {
     return buffer->iface.free_buffer == ggml_backend_rpc_buffer_free_buffer;
 }
 
+static bool rpc_tensor_uses_private_fp8(const ggml_tensor * tensor) {
+    for (const ggml_tensor * current = tensor; current != nullptr; current = current->view_src) {
+        if (current->type == GGML_TYPE_F8_E4M3FN_FAST) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static rpc_tensor serialize_tensor(const ggml_tensor * tensor) {
     rpc_tensor result;
     if (!tensor) {
+        memset(&result, 0, sizeof(result));
+        return result;
+    }
+    if (rpc_tensor_uses_private_fp8(tensor)) {
+        GGML_LOG_ERROR("[%s] private FP8 runtime storage is CPU-local and cannot cross RPC\n",
+                       __func__);
         memset(&result, 0, sizeof(result));
         return result;
     }
@@ -991,7 +1006,7 @@ bool rpc_server::buffer_clear(const rpc_msg_buffer_clear_req & request) {
 
 ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor) {
     // Validate tensor type before using it
-    if (tensor->type >= GGML_TYPE_COUNT) {
+    if (tensor->type >= GGML_TYPE_COUNT || tensor->type == GGML_TYPE_F8_E4M3FN_FAST) {
         GGML_LOG_ERROR("[%s] invalid tensor type received: %u\n", __func__, tensor->type);
         return nullptr;
     }
@@ -1821,7 +1836,14 @@ static ggml_backend_buffer_type_t ggml_backend_rpc_device_get_buffer_type(ggml_b
 
 static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     GGML_UNUSED(dev);
-    GGML_UNUSED(op);
+    if (rpc_tensor_uses_private_fp8(op)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (rpc_tensor_uses_private_fp8(op->src[i])) {
+            return false;
+        }
+    }
     //TODO: call the remote backend and cache the results
     return true;
 }

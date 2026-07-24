@@ -1049,6 +1049,20 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
 }
 
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
+    for (const struct ggml_tensor * current = op; current != NULL; current = current->view_src) {
+        if (current->type == GGML_TYPE_F8_E4M3FN_FAST) {
+            return false;
+        }
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        for (const struct ggml_tensor * current = op->src[i];
+             current != NULL; current = current->view_src) {
+            if (current->type == GGML_TYPE_F8_E4M3FN_FAST) {
+                return false;
+            }
+        }
+    }
+
     const bool has_simdgroup_mm        = dev->props.has_simdgroup_mm;
     const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
     const bool has_bfloat              = dev->props.has_bfloat;

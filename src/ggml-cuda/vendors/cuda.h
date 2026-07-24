@@ -3,6 +3,10 @@
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <cublas_v2.h>
+#if CUDART_VERSION >= 12080
+#include <cublasLt.h>
+#define GGML_CUDA_NATIVE_FAST_FP8
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 

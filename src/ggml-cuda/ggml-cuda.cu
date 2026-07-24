@@ -25,6 +25,7 @@
 #include "ggml-cuda/diagmask.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
+#include "ggml-cuda/fast-fp8.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
@@ -617,6 +618,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         if (cublas_handles[i] != nullptr) {
             CUBLAS_CHECK(cublasDestroy(cublas_handles[i]));
         }
+        if (cublas_ieee_handles[i] != nullptr) {
+            CUBLAS_CHECK(cublasDestroy(cublas_ieee_handles[i]));
+        }
+#ifdef GGML_CUDA_NATIVE_FAST_FP8
+        if (cublaslt_handles[i] != nullptr) {
+            CUBLAS_CHECK(cublasLtDestroy(cublaslt_handles[i]));
+        }
+#endif
     }
 }
 
@@ -1671,7 +1680,14 @@ static void ggml_cuda_op_mul_mat_cublas(
         }
         const nv_bfloat16 * src1_ptr = src1->type == GGML_TYPE_BF16 ? (const nv_bfloat16 *) src1_ddf_i : src1_as_bf16.get();
         const nv_bfloat16 * src0_ptr = (const nv_bfloat16 *)src0_dd_i;
-        ggml_cuda_pool_alloc<nv_bfloat16> dst_bf16(ctx.pool(id), row_diff*src1_ncols);
+        const bool output_f32 = dst->op_params[0] != GGML_PREC_DEFAULT;
+        ggml_cuda_pool_alloc<nv_bfloat16> dst_bf16(ctx.pool(id));
+        void * dst_ptr = dst_dd_i;
+        cudaDataType_t dst_type = CUDA_R_32F;
+        if (!output_f32) {
+            dst_ptr = dst_bf16.alloc(row_diff*src1_ncols);
+            dst_type = CUDA_R_16BF;
+        }
 
         const float alpha_f32 = 1.0f;
         const float beta_f32  = 0.0f;
@@ -1682,12 +1698,16 @@ static void ggml_cuda_op_mul_mat_cublas(
                     row_diff, src1_ncols, ne10,
                     &alpha_f32,  src0_ptr,       CUDA_R_16BF, ne00,
                                  src1_ptr,       CUDA_R_16BF, ne10,
-                    &beta_f32,   dst_bf16.get(), CUDA_R_16BF, ldc,
+                    &beta_f32,   dst_ptr,        dst_type,    ldc,
                     CUBLAS_COMPUTE_32F,
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-        const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(GGML_TYPE_BF16);
-        to_fp32_cuda(dst_bf16.get(), dst_dd_i, row_diff*src1_ncols, stream);
+        if (!output_f32) {
+            const to_fp32_cuda_t to_fp32_cuda =
+                ggml_get_to_fp32_cuda(GGML_TYPE_BF16);
+            to_fp32_cuda(dst_bf16.get(), dst_dd_i,
+                         row_diff*src1_ncols, stream);
+        }
     } else if (fast_fp16_hardware_available(cc) && use_fp16) {
         // convert src0 and src1 to fp16, multiply as fp16, convert dst to fp32
         ggml_cuda_pool_alloc<half> src0_as_f16(ctx.pool(id));
@@ -1770,9 +1790,15 @@ static void ggml_cuda_op_mul_mat_cublas(
         const float alpha = 1.0f;
         const float beta = 0.0f;
 
-        CUBLAS_CHECK(cublasSetStream(ctx.cublas_handle(id), stream));
+        const bool force_ieee_f32 =
+            dst->op_params[0] == GGML_PREC_F32_IEEE &&
+            src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32;
+        cublasHandle_t handle = force_ieee_f32
+                                    ? ctx.cublas_ieee_handle(id)
+                                    : ctx.cublas_handle(id);
+        CUBLAS_CHECK(cublasSetStream(handle, stream));
         CUBLAS_CHECK(
-            cublasSgemm(ctx.cublas_handle(id), CUBLAS_OP_T, CUBLAS_OP_N,
+            cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                     row_diff, src1_ncols, ne10,
                     &alpha, src0_ddf_i,  ne00,
                             src1_ddf1_i, ne10,
@@ -2541,6 +2567,16 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const bool split = ggml_backend_buft_is_cuda_split(src0->buffer->buft);
 
+    if (src0->type == GGML_TYPE_F8_E4M3FN_FAST) {
+        GGML_ASSERT(!split);
+        // This private storage type has no generic CUDA conversion trait by
+        // design.  It must never drift into MMF/MMQ or ordinary cuBLAS, where
+        // it would either assert or silently change the fast-path semantics.
+        ggml_cuda_op_mul_mat(ctx, src0, src1, dst,
+                            ggml_cuda_op_mul_mat_fast_fp8, nullptr);
+        return;
+    }
+
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
     // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
     // Therefore, in such cases use cuBLAS.
@@ -2601,6 +2637,17 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     bool use_batched_cublas_f32  = src0->type == GGML_TYPE_F32;
 
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
+    const bool force_ieee_f32 =
+        ggml_get_op_params_i32(dst, 0) == GGML_PREC_F32_IEEE &&
+        src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+        dst->type == GGML_TYPE_F32;
+    if (force_ieee_f32) {
+        // The F32 MMF kernels use mma.sync TF32 instructions. ComfyUI's LoRA
+        // merge uses Torch HIGHEST/IEEE F32, so this marked operation must
+        // reach the ordinary cuBLAS path with TF32 disabled.
+        use_mul_mat_vec_f = false;
+        use_mul_mat_f     = false;
+    }
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && !split && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return;
     }
@@ -3259,6 +3306,22 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
+
+        bool uses_private_fast_fp8 = node->type == GGML_TYPE_F8_E4M3FN_FAST;
+        for (int source = 0; source < GGML_MAX_SRC && !uses_private_fast_fp8; ++source) {
+            uses_private_fast_fp8 = node->src[source] != nullptr &&
+                                    node->src[source]->type == GGML_TYPE_F8_E4M3FN_FAST;
+        }
+        if (uses_private_fast_fp8) {
+            // cuBLASLt itself supports capture, but phase one creates shape
+            // descriptors and chooses an implicit algorithm at submission.
+            // Keep that lifecycle outside capture until descriptors, algo and
+            // temporary activation storage are cached before capture begins.
+            use_cuda_graph = false;
+#ifndef NDEBUG
+            GGML_LOG_DEBUG("%s: disabling CUDA graphs for native fast FP8\n", __func__);
+#endif
+        }
 
         if (ggml_is_empty(node) || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_NONE) {
             continue;
@@ -4837,13 +4900,35 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
     CUDA_CHECK(cudaMemGetInfo(free, total));
 }
 
-extern "C" GGML_BACKEND_API uint32_t ggml_backend_cuda_get_device_thread_capacity(int device);
-
 extern "C" GGML_BACKEND_API uint32_t ggml_backend_cuda_get_device_thread_capacity(int device) {
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
     return static_cast<uint32_t>(prop.multiProcessorCount) *
            static_cast<uint32_t>(prop.maxThreadsPerMultiProcessor);
+}
+
+extern "C" GGML_BACKEND_API bool ggml_backend_cuda_comfy_stochastic_e4m3fn_requantize(
+        ggml_backend_t backend,
+        ggml_tensor * tensor,
+        uint32_t seed,
+        uint32_t cuda_thread_capacity,
+        const uint8_t * round_table,
+        size_t round_table_size) {
+    if (!ggml_backend_is_cuda(backend) || tensor == nullptr ||
+        tensor->buffer == nullptr ||
+        ggml_backend_buft_is_cuda_split(tensor->buffer->buft)) {
+        return false;
+    }
+    auto * cuda_ctx =
+        static_cast<ggml_backend_cuda_context *>(backend->context);
+    return ggml_cuda_comfy_stochastic_e4m3fn_requantize(
+        cuda_ctx->device,
+        cuda_ctx->stream(),
+        tensor,
+        seed,
+        cuda_thread_capacity,
+        round_table,
+        round_table_size);
 }
 
 bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
@@ -5079,6 +5164,64 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             if (buft_ctx->device != dev_ctx->device) {
                 return false;
             }
+        }
+    }
+
+    bool uses_private_fast_fp8 = op->type == GGML_TYPE_F8_E4M3FN_FAST;
+    for (int i = 0; i < GGML_MAX_SRC && !uses_private_fast_fp8; ++i) {
+        uses_private_fast_fp8 = op->src[i] != nullptr &&
+                                op->src[i]->type == GGML_TYPE_F8_E4M3FN_FAST;
+    }
+    if (uses_private_fast_fp8) {
+        switch (op->op) {
+            case GGML_OP_NONE:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_VIEW:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+                return true;
+            case GGML_OP_MUL_MAT: {
+                const ggml_tensor * weight = op->src[0];
+                const ggml_tensor * activation = op->src[1];
+                if (weight == nullptr || activation == nullptr ||
+                    weight->type != GGML_TYPE_F8_E4M3FN_FAST ||
+                    activation->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                const int32_t hint = ggml_get_op_params_i32(op, 1);
+                if (hint != GGML_HINT_NONE &&
+                    hint != GGML_HINT_FAST_FP8_DYNAMIC_ACTIVATION_SCALE) {
+                    return false;
+                }
+                if (!ggml_cuda_fast_fp8_device_supported(
+                        ggml_cuda_info().devices[dev_ctx->device].cc)) {
+                    return false;
+                }
+                if (weight->ne[2] != 1 || weight->ne[3] != 1 ||
+                    activation->ne[2] != 1 || activation->ne[3] != 1 ||
+                    op->ne[2] != 1 || op->ne[3] != 1 ||
+                    weight->ne[0] <= 0 || weight->ne[0] % 16 != 0 ||
+                    weight->ne[1] <= 0 || weight->ne[1] % 16 != 0 ||
+                    activation->ne[1] <= 0) {
+                    return false;
+                }
+                if (!ggml_is_contiguous(weight) || !ggml_is_contiguous(activation) ||
+                    !ggml_is_contiguous(op) || ggml_is_transposed(weight) ||
+                    ggml_is_transposed(activation) || weight->view_src != nullptr ||
+                    op->view_src != nullptr ||
+                    (activation->view_src != nullptr && activation->view_offs % 16 != 0)) {
+                    return false;
+                }
+                if ((weight->buffer != nullptr &&
+                     ggml_backend_buft_is_cuda_split(weight->buffer->buft)) ||
+                    (activation->buffer != nullptr &&
+                     ggml_backend_buft_is_cuda_split(activation->buffer->buft))) {
+                    return false;
+                }
+                return true;
+            }
+            default:
+                return false;
         }
     }
 

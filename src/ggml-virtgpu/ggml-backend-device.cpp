@@ -29,7 +29,24 @@ static void ggml_backend_remoting_device_get_memory(ggml_backend_dev_t dev, size
     *total = gpu->cached_device_info.memory_total;
 }
 
+static bool ggml_backend_remoting_tensor_uses_private_fp8(const ggml_tensor * tensor) {
+    for (const ggml_tensor * current = tensor; current != nullptr; current = current->view_src) {
+        if (current->type == GGML_TYPE_F8_E4M3FN_FAST) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool ggml_backend_remoting_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    if (ggml_backend_remoting_tensor_uses_private_fp8(op)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (ggml_backend_remoting_tensor_uses_private_fp8(op->src[i])) {
+            return false;
+        }
+    }
 #if USE_ALWAYS_TRUE_SUPPORTS_OP == 1
     /* ggml-rpc cheats it like this */
     /* with the current implementation of serialize_tensor, the src/view aren't properly passed */

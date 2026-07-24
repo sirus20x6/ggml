@@ -39,6 +39,18 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type(v
 GGML_BACKEND_API int  ggml_backend_cuda_get_device_count(void);
 GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char * description, size_t description_size);
 GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);
+GGML_BACKEND_API uint32_t ggml_backend_cuda_get_device_thread_capacity(int device);
+
+// Requantize an already-patched F32/F16/BF16 CUDA tensor in place with
+// ComfyUI's CUDA E4M3FN stochastic-rounding contract. `round_table` is the
+// exhaustive [F16 bits][random byte] -> E4M3FN code oracle.
+GGML_BACKEND_API bool ggml_backend_cuda_comfy_stochastic_e4m3fn_requantize(
+        ggml_backend_t backend,
+        struct ggml_tensor * tensor,
+        uint32_t seed,
+        uint32_t cuda_thread_capacity,
+        const uint8_t * round_table,
+        size_t round_table_size);
 
 GGML_BACKEND_API bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size);
 GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);

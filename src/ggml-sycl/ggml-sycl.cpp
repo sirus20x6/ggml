@@ -5391,6 +5391,20 @@ static ggml_backend_buffer_t ggml_backend_sycl_device_buffer_from_host_ptr(ggml_
 }
 
 static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    for (const ggml_tensor * current = op; current != nullptr; current = current->view_src) {
+        if (current->type == GGML_TYPE_F8_E4M3FN_FAST) {
+            return false;
+        }
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        for (const ggml_tensor * current = op->src[i];
+             current != nullptr; current = current->view_src) {
+            if (current->type == GGML_TYPE_F8_E4M3FN_FAST) {
+                return false;
+            }
+        }
+    }
+
     ggml_backend_sycl_device_context *sycl_ctx =
         (ggml_backend_sycl_device_context *)dev->context;
     int device = sycl_ctx->device;
