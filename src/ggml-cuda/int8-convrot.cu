@@ -287,6 +287,15 @@ namespace {
         return alignment;
     }
 
+    template <typename T>
+    static T* align_cublaslt_pointer(uint8_t* storage) {
+        GGML_ASSERT(storage != nullptr);
+        constexpr uintptr_t alignment = 256;
+        const uintptr_t address       = reinterpret_cast<uintptr_t>(storage);
+        return reinterpret_cast<T*>(
+            (address + alignment - 1) & ~(alignment - 1));
+    }
+
 }  // namespace
 
 bool ggml_cuda_int8_convrot_device_supported(int cc) {
@@ -379,10 +388,17 @@ void ggml_cuda_op_mul_mat_int8_convrot(
         return;
     }
 
-    ggml_cuda_pool_alloc<int32_t> accumulator(
-        ctx.pool(device), static_cast<size_t>(m * n));
+    const size_t accumulator_bytes =
+        static_cast<size_t>(m * n) * sizeof(int32_t);
+    ggml_cuda_pool_alloc<uint8_t> accumulator_storage(
+        ctx.pool(device), accumulator_bytes + 255);
+    int32_t* accumulator =
+        align_cublaslt_pointer<int32_t>(accumulator_storage.get());
     constexpr size_t workspace_bytes = 32u * 1024u * 1024u;
-    ggml_cuda_pool_alloc<uint8_t> workspace(ctx.pool(device), workspace_bytes);
+    ggml_cuda_pool_alloc<uint8_t> workspace_storage(
+        ctx.pool(device), workspace_bytes + 255);
+    uint8_t* workspace =
+        align_cublaslt_pointer<uint8_t>(workspace_storage.get());
     int8_matmul_descriptors descriptors;
     CUBLAS_CHECK(cublasLtMatmulDescCreate(
         &descriptors.operation, CUBLAS_COMPUTE_32I, CUDA_R_32I));
@@ -417,7 +433,7 @@ void ggml_cuda_op_mul_mat_int8_convrot(
     const uint32_t activation_alignment =
         cublaslt_pointer_alignment(quantized_activation.get());
     const uint32_t output_alignment =
-        cublaslt_pointer_alignment(accumulator.get());
+        cublaslt_pointer_alignment(accumulator);
     CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
         descriptors.preference,
         CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES,
@@ -463,12 +479,12 @@ void ggml_cuda_op_mul_mat_int8_convrot(
         quantized_activation.get(),
         descriptors.activation,
         &beta,
-        accumulator.get(),
+        accumulator,
         descriptors.output,
-        accumulator.get(),
+        accumulator,
         descriptors.output,
         &heuristic.algo,
-        workspace.get(),
+        workspace,
         workspace_bytes,
         stream);
     if (matmul_status != CUBLAS_STATUS_SUCCESS) {
@@ -492,7 +508,7 @@ void ggml_cuda_op_mul_mat_int8_convrot(
     dequantize_i32_to_bf16_f32<<<
         static_cast<unsigned int>((elements + threads - 1) / threads),
         threads, 0, stream>>>(
-        accumulator.get(),
+        accumulator,
         activation_scales.get(),
         static_cast<const float*>(weight_scales->data),
         dst_dd_i,
