@@ -277,6 +277,16 @@ namespace {
             input, output, scales, k);
     }
 
+    static uint32_t cublaslt_pointer_alignment(const void* pointer) {
+        GGML_ASSERT(pointer != nullptr);
+        const uintptr_t address = reinterpret_cast<uintptr_t>(pointer);
+        uint32_t alignment      = 1;
+        while (alignment < 256 && address % (alignment * 2) == 0) {
+            alignment *= 2;
+        }
+        return alignment;
+    }
+
 }  // namespace
 
 bool ggml_cuda_int8_convrot_device_supported(int cc) {
@@ -397,6 +407,37 @@ void ggml_cuda_op_mul_mat_int8_convrot(
         CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
         &preferred_workspace,
         sizeof(preferred_workspace)));
+    // cuBLASLt's heuristic assumes 256-byte operands unless told otherwise.
+    // ggml CUDA model buffers guarantee 128-byte alignment, and individual
+    // packed tensors can therefore begin at 128 mod 256.  Selecting an
+    // algorithm under the default promise and then passing such a tensor
+    // makes cublasLtMatmul reject the otherwise valid INT8 GEMM at runtime.
+    const uint32_t weight_alignment =
+        cublaslt_pointer_alignment(src0_dd_i);
+    const uint32_t activation_alignment =
+        cublaslt_pointer_alignment(quantized_activation.get());
+    const uint32_t output_alignment =
+        cublaslt_pointer_alignment(accumulator.get());
+    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+        descriptors.preference,
+        CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES,
+        &weight_alignment,
+        sizeof(weight_alignment)));
+    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+        descriptors.preference,
+        CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+        &activation_alignment,
+        sizeof(activation_alignment)));
+    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+        descriptors.preference,
+        CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,
+        &output_alignment,
+        sizeof(output_alignment)));
+    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+        descriptors.preference,
+        CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES,
+        &output_alignment,
+        sizeof(output_alignment)));
     cublasLtMatmulHeuristicResult_t heuristic = {};
     int returned                              = 0;
     CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
@@ -413,7 +454,7 @@ void ggml_cuda_op_mul_mat_int8_convrot(
     GGML_ASSERT(returned == 1);
     const int32_t alpha = 1;
     const int32_t beta  = 0;
-    CUBLAS_CHECK(cublasLtMatmul(
+    const cublasStatus_t matmul_status = cublasLtMatmul(
         ctx.cublaslt_handle(device),
         descriptors.operation,
         &alpha,
@@ -429,7 +470,22 @@ void ggml_cuda_op_mul_mat_int8_convrot(
         &heuristic.algo,
         workspace.get(),
         workspace_bytes,
-        stream));
+        stream);
+    if (matmul_status != CUBLAS_STATUS_SUCCESS) {
+        GGML_LOG_ERROR(
+            "native INT8 ConvRot cuBLASLt matmul failed on CUDA%d: "
+            "status=%d, M=%" PRId64 ", N=%" PRId64 ", K=%" PRId64
+            ", align(A/B/C)=%u/%u/%u\n",
+            device,
+            static_cast<int>(matmul_status),
+            m,
+            n,
+            k,
+            weight_alignment,
+            activation_alignment,
+            output_alignment);
+        CUBLAS_CHECK(matmul_status);
+    }
 
     constexpr int threads  = 256;
     const int64_t elements = m * n;
