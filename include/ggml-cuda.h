@@ -52,6 +52,33 @@ GGML_BACKEND_API bool ggml_backend_cuda_comfy_stochastic_e4m3fn_requantize(
         const uint8_t * round_table,
         size_t round_table_size);
 
+// Optional flash-attention override.
+//
+// Lets an embedder supply its own attention implementation for FLASH_ATTN_EXT
+// nodes without ggml knowing anything about it. This exists because a faster
+// third-party attention kernel is an EAGER CUDA call needing real device
+// pointers, and there is no other place to put one:
+//
+//   - graph construction has no data yet, and
+//   - GGML_OP_CUSTOM is implemented by the CPU backend only, so routing through
+//     it would force a device->host->device copy per attention call and be
+//     slower than the kernel it replaces.
+//
+// `fn` is called at the top of flash-attention dispatch with the backend's own
+// CUDA stream (as void*, to keep this header free of CUDA types) and the
+// destination tensor, whose src[0..3] are Q, K, V, mask.
+//
+// Return true if the override handled the node. Return FALSE to decline, in
+// which case ggml runs its normal kernel selection unchanged -- that is the
+// contract for shapes, dtypes, or masks the override does not support, and it
+// means declining is always safe.
+//
+// Set to NULL to remove. Intended to be set once during initialization; it is a
+// plain global with no synchronization, so do not swap it while graphs are
+// executing.
+typedef bool (*ggml_backend_cuda_fattn_override_t)(void * stream, struct ggml_tensor * dst);
+GGML_BACKEND_API void ggml_backend_cuda_set_fattn_override(ggml_backend_cuda_fattn_override_t fn);
+
 GGML_BACKEND_API bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size);
 GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 

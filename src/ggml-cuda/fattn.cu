@@ -6,6 +6,22 @@
 #include "fattn-wmma-f16.cuh"
 #include "fattn.cuh"
 
+#include "ggml-cuda.h"
+
+// Optional embedder-supplied attention. See ggml-cuda.h for the contract; the
+// short version is that returning false is always safe and falls through to
+// ggml's own kernel selection unchanged.
+//
+// A plain global rather than something thread-local or atomic: it is documented
+// as set-once-at-init, and adding synchronization on the hot path of every
+// attention node to guard against a usage pattern the API forbids would cost
+// more than it protects.
+static ggml_backend_cuda_fattn_override_t g_fattn_override = nullptr;
+
+void ggml_backend_cuda_set_fattn_override(ggml_backend_cuda_fattn_override_t fn) {
+    g_fattn_override = fn;
+}
+
 template <int DKQ, int DV, int ncols2>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -574,6 +590,15 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+
+    // Give an embedder-supplied implementation first refusal. It receives the
+    // backend's own stream, so anything it enqueues is ordered with the rest of
+    // the graph without extra synchronization. Declining costs one predictable
+    // branch and leaves the selection below untouched.
+    if (g_fattn_override != nullptr && g_fattn_override(ctx.stream(), dst)) {
+        return;
+    }
+
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
