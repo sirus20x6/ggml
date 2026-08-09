@@ -178,17 +178,22 @@ void ggml_print_backtrace(void) {
     size_t size = 0;
     char * line = NULL;
     ssize_t length = 0;
-    while ((length = getline(&line, &size, f)) > 0) {
-        if (!strncmp(line, "TracerPid:", sizeof("TracerPid:") - 1) &&
-            (length != sizeof("TracerPid:\t0\n") - 1 || line[length - 2] != '0')) {
-            // Already being debugged, and the breakpoint is the later abort()
-            free(line);
-            fclose(f);
-            return;
+    // Sandboxed workers may intentionally deny procfs. Backtrace collection is
+    // diagnostic only; a failed probe must never dereference a null FILE and
+    // replace the original assertion with a second crash.
+    if (f != NULL) {
+        while ((length = getline(&line, &size, f)) > 0) {
+            if (!strncmp(line, "TracerPid:", sizeof("TracerPid:") - 1) &&
+                (length != sizeof("TracerPid:\t0\n") - 1 || line[length - 2] != '0')) {
+                // Already being debugged, and the breakpoint is the later abort()
+                free(line);
+                fclose(f);
+                return;
+            }
         }
+        fclose(f);
     }
     free(line);
-    fclose(f);
     int lock[2] = { -1, -1 };
     (void) !pipe(lock); // Don't start gdb until after PR_SET_PTRACER
 #endif
